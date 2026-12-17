@@ -13,8 +13,7 @@ import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid
 } from "recharts";
 
-const API = "http://127.0.0.1:8000";
-const TOKEN_KEY = "edupredict_token";
+const API = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";const TOKEN_KEY = "edupredict_token";
 const ROLE_KEY = "edupredict_role";
 const USER_KEY = "edupredict_user";
 
