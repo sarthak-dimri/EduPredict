@@ -1,11 +1,13 @@
 
 from pathlib import Path
+import os
 import sqlite3
 import io
 import csv
 
 import joblib
 import pandas as pd
+import numpy as np
 
 from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,7 +37,19 @@ from backend.auth import (
 # ==========================================
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "dataset" / "edupredict.db"
+
+DB_PATH_VALUE = os.getenv(
+    "EDUPREDICT_DB_PATH",
+    "dataset/edupredict.db"
+)
+
+DB_PATH = Path(DB_PATH_VALUE)
+
+if not DB_PATH.is_absolute():
+    DB_PATH = BASE_DIR / DB_PATH
+
+DB_PATH = DB_PATH.resolve()
+
 MODEL_PATH = BASE_DIR / "model" / "best_model.pkl"
 
 FEATURES = [
@@ -52,12 +66,39 @@ app = FastAPI(
     version="3.0.0",
 )
 
+
+# ==========================================
+# CORS CONFIGURATION
+# ==========================================
+
+allowed_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+
+netlify_url = os.getenv("NETLIFY_URL", "").strip().rstrip("/")
+
+if netlify_url:
+    allowed_origins.append(netlify_url)
+
+frontend_url = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+
+if frontend_url:
+    allowed_origins.append(frontend_url)
+
+extra_origins = os.getenv("EXTRA_CORS_ORIGINS", "")
+
+for origin in extra_origins.split(","):
+    origin = origin.strip().rstrip("/")
+    if origin:
+        allowed_origins.append(origin)
+
+# Remove duplicate origins.
+allowed_origins = list(dict.fromkeys(allowed_origins))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -71,9 +112,165 @@ app.include_router(auth_router)
 # ==========================================
 
 try:
+    if not MODEL_PATH.exists():
+        raise FileNotFoundError(
+            f"Model file not found: {MODEL_PATH}"
+        )
+
     model = joblib.load(MODEL_PATH)
+
+    print("EduPredict ML model loaded successfully.")
+
 except Exception as error:
-    raise RuntimeError(f"Could not load ML model: {error}")
+    raise RuntimeError(
+        f"Could not load ML model: {error}"
+    )
+
+
+# ==========================================
+# DATABASE INITIALIZATION
+# ==========================================
+
+def initialize_demo_database():
+
+    demo_mode = os.getenv(
+        "EDUPREDICT_DEMO_MODE", "false"
+    ).strip().lower() == "true"
+
+    if not demo_mode:
+        print("Demo mode is disabled.")
+        return
+
+    try:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+        print(f"Database location: {DB_PATH}")
+        print(f"Database directory exists: {DB_PATH.parent.exists()}")
+
+        with sqlite3.connect(str(DB_PATH), timeout=10) as connection:
+
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS students (
+                    Student_ID TEXT PRIMARY KEY,
+                    Student_Name TEXT NOT NULL,
+                    Attendance REAL,
+                    Internal_Marks REAL,
+                    Study_Hours REAL,
+                    Assignment_Completion REAL,
+                    Previous_Backlogs INTEGER,
+                    Risk_Level TEXT
+                )
+            """)
+
+            count = connection.execute(
+                "SELECT COUNT(*) FROM students"
+            ).fetchone()[0]
+
+            if count > 0:
+                print(
+                    f"Demo database already contains {count} students."
+                )
+                return
+
+            np.random.seed(42)
+
+            first_names = [
+                "Rahul", "Priya", "Aman", "Sneha", "Arjun",
+                "Anjali", "Rohit", "Neha", "Karan", "Simran",
+                "Aditya", "Ishita", "Vikas", "Pooja", "Sarthak"
+            ]
+
+            last_names = [
+                "Sharma", "Verma", "Singh", "Gupta", "Joshi",
+                "Kumar", "Mehta", "Rawat", "Negi", "Pandey"
+            ]
+
+            records = []
+
+            for i in range(1, 501):
+
+                name = (
+                    f"{np.random.choice(first_names)} "
+                    f"{np.random.choice(last_names)}"
+                )
+
+                attendance = int(np.random.randint(35, 101))
+                marks = int(np.random.randint(5, 31))
+                hours = round(
+                    float(np.random.uniform(0.5, 8)), 1
+                )
+                assignments = int(np.random.randint(20, 101))
+                backlogs = int(np.random.randint(0, 5))
+
+                score = 0
+
+                if attendance < 60:
+                    score += 2
+                elif attendance < 75:
+                    score += 1
+
+                if marks < 12:
+                    score += 2
+                elif marks < 18:
+                    score += 1
+
+                if hours < 2:
+                    score += 2
+                elif hours < 4:
+                    score += 1
+
+                if assignments < 50:
+                    score += 2
+                elif assignments < 70:
+                    score += 1
+
+                if backlogs >= 2:
+                    score += 2
+                elif backlogs == 1:
+                    score += 1
+
+                if score >= 6:
+                    risk = "High Risk"
+                elif score >= 3:
+                    risk = "Medium Risk"
+                else:
+                    risk = "Low Risk"
+
+                records.append((
+                    f"STU{i:03d}",
+                    name,
+                    attendance,
+                    marks,
+                    hours,
+                    assignments,
+                    backlogs,
+                    risk
+                ))
+
+            connection.executemany("""
+                INSERT INTO students (
+                    Student_ID,
+                    Student_Name,
+                    Attendance,
+                    Internal_Marks,
+                    Study_Hours,
+                    Assignment_Completion,
+                    Previous_Backlogs,
+                    Risk_Level
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, records)
+
+            print("EduPredict demo database created.")
+            print("Total sample students:", len(records))
+
+    except sqlite3.Error as error:
+        raise RuntimeError(
+            f"Database initialization failed at {DB_PATH}: {error}"
+        )
+
+
+initialize_demo_database()
 
 
 # ==========================================
@@ -81,11 +278,19 @@ except Exception as error:
 # ==========================================
 
 def get_connection():
-    if not DB_PATH.exists():
-        raise RuntimeError(f"Database not found: {DB_PATH}")
 
-    connection = sqlite3.connect(DB_PATH, timeout=10)
+    if not DB_PATH.exists():
+        raise RuntimeError(
+            f"Database not found: {DB_PATH}"
+        )
+
+    connection = sqlite3.connect(
+        str(DB_PATH),
+        timeout=10
+    )
+
     connection.row_factory = sqlite3.Row
+
     return connection
 
 
@@ -110,6 +315,7 @@ class StudentInput(PredictionInput):
 # ==========================================
 
 def normalize_risk(value):
+
     label = str(value).strip().lower()
 
     if "high" in label or label == "2":
@@ -148,7 +354,9 @@ def make_prediction(data):
 
     if hasattr(model, "predict_proba"):
         probabilities = model.predict_proba(input_data)[0]
-        confidence = round(float(max(probabilities)) * 100, 2)
+        confidence = round(
+            float(max(probabilities)) * 100, 2
+        )
 
     return risk, confidence
 
@@ -217,8 +425,6 @@ def home():
 
 # ==========================================
 # GET STUDENTS
-# ADMIN: ALL STUDENTS
-# STUDENT: OWN PROFILE ONLY
 # ==========================================
 
 @app.get("/students")
@@ -244,7 +450,10 @@ def get_students(user=Depends(get_current_user)):
         return [dict(row) for row in rows]
 
     except Exception as error:
-        raise HTTPException(status_code=500, detail=str(error))
+        raise HTTPException(
+            status_code=500,
+            detail=str(error)
+        )
 
 
 # ==========================================
@@ -287,7 +496,10 @@ def get_analytics(user=Depends(get_current_admin)):
         }
 
     except Exception as error:
-        raise HTTPException(status_code=500, detail=str(error))
+        raise HTTPException(
+            status_code=500,
+            detail=str(error)
+        )
 
 
 # ==========================================
@@ -318,7 +530,9 @@ def export_students_csv(user=Depends(get_current_admin)):
         writer.writerow(columns)
 
         for row in rows:
-            writer.writerow([row[column] for column in columns])
+            writer.writerow([
+                row[column] for column in columns
+            ])
 
         csv_bytes = output.getvalue().encode("utf-8-sig")
 
@@ -332,7 +546,10 @@ def export_students_csv(user=Depends(get_current_admin)):
         )
 
     except Exception as error:
-        raise HTTPException(status_code=500, detail=str(error))
+        raise HTTPException(
+            status_code=500,
+            detail=str(error)
+        )
 
 
 # ==========================================
@@ -385,7 +602,9 @@ def export_students_pdf(user=Depends(get_current_admin)):
         styles = getSampleStyleSheet()
         elements = []
 
-        elements.append(Paragraph("EduPredict", styles["Title"]))
+        elements.append(
+            Paragraph("EduPredict", styles["Title"])
+        )
 
         elements.append(
             Paragraph(
@@ -473,12 +692,14 @@ def export_students_pdf(user=Depends(get_current_admin)):
         )
 
     except Exception as error:
-        raise HTTPException(status_code=500, detail=str(error))
+        raise HTTPException(
+            status_code=500,
+            detail=str(error)
+        )
 
 
 # ==========================================
 # AI PREDICTION
-# ADMIN + STUDENT
 # ==========================================
 
 @app.post("/predict")
@@ -500,7 +721,10 @@ def predict_student(
         }
 
     except Exception as error:
-        raise HTTPException(status_code=500, detail=str(error))
+        raise HTTPException(
+            status_code=500,
+            detail=str(error)
+        )
 
 
 # ==========================================
@@ -588,7 +812,10 @@ def register_student(
         )
 
     except Exception as error:
-        raise HTTPException(status_code=500, detail=str(error))
+        raise HTTPException(
+            status_code=500,
+            detail=str(error)
+        )
 
 
 # ==========================================
@@ -664,7 +891,10 @@ def update_student(
         raise
 
     except Exception as error:
-        raise HTTPException(status_code=500, detail=str(error))
+        raise HTTPException(
+            status_code=500,
+            detail=str(error)
+        )
 
 
 # ==========================================
@@ -696,7 +926,6 @@ def delete_student(
                 (student_id,)
             )
 
-            # Also remove linked student login
             connection.execute(
                 "DELETE FROM auth_users WHERE student_id = ?",
                 (student_id,)
@@ -712,4 +941,7 @@ def delete_student(
         raise
 
     except Exception as error:
-        raise HTTPException(status_code=500, detail=str(error))
+        raise HTTPException(
+            status_code=500,
+            detail=str(error)
+        )

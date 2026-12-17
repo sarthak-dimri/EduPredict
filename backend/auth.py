@@ -11,13 +11,47 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 from pwdlib import PasswordHash
 
-router = APIRouter(prefix="/auth", tags=["Authentication"])
+
+# ==========================================
+# ROUTER CONFIGURATION
+# ==========================================
+
+router = APIRouter(
+    prefix="/auth",
+    tags=["Authentication"]
+)
+
+
+# ==========================================
+# PROJECT CONFIGURATION
+# ==========================================
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "dataset" / "edupredict.db"
 
-# Load private environment variables
 load_dotenv(BASE_DIR / ".env")
+
+DB_PATH_VALUE = os.getenv(
+    "EDUPREDICT_DB_PATH",
+    "dataset/edupredict.db"
+).strip()
+
+DB_PATH = Path(DB_PATH_VALUE)
+
+if not DB_PATH.is_absolute():
+    DB_PATH = BASE_DIR / DB_PATH
+
+DB_PATH = DB_PATH.resolve()
+
+print("========== EDUPREDICT AUTH CONFIG ==========")
+print("PROJECT DIRECTORY:", BASE_DIR)
+print("DATABASE PATH:", DB_PATH)
+print("DATABASE PARENT:", DB_PATH.parent)
+print("============================================")
+
+
+# ==========================================
+# AUTHENTICATION ENVIRONMENT VARIABLES
+# ==========================================
 
 SECRET_KEY = os.getenv("EDUPREDICT_SECRET")
 ADMIN_USERNAME = os.getenv("EDUPREDICT_ADMIN")
@@ -27,11 +61,13 @@ if not SECRET_KEY or not ADMIN_USERNAME or not ADMIN_PASSWORD:
     raise RuntimeError(
         "Missing authentication environment variables. "
         "Configure EDUPREDICT_SECRET, EDUPREDICT_ADMIN "
-        "and EDUPREDICT_PASSWORD in the root .env file."
+        "and EDUPREDICT_PASSWORD."
     )
 
 if len(SECRET_KEY) < 32:
-    raise RuntimeError("EDUPREDICT_SECRET must be at least 32 characters.")
+    raise RuntimeError(
+        "EDUPREDICT_SECRET must be at least 32 characters."
+    )
 
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
@@ -39,6 +75,10 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 60
 password_hash = PasswordHash.recommended()
 security = HTTPBearer()
 
+
+# ==========================================
+# REQUEST MODELS
+# ==========================================
 
 class StudentRegister(BaseModel):
     student_id: str = Field(min_length=3, max_length=30)
@@ -52,31 +92,95 @@ class LoginInput(BaseModel):
     password: str
 
 
-def get_db():
-    connection = sqlite3.connect(DB_PATH, timeout=10)
-    connection.row_factory = sqlite3.Row
-    return connection
+# ==========================================
+# DATABASE CONNECTION
+# ==========================================
 
+def get_db():
+
+    try:
+        print("========== DATABASE CONNECTION ==========")
+        print("DATABASE PATH:", DB_PATH)
+        print("DATABASE PARENT:", DB_PATH.parent)
+        print("PARENT EXISTS:", DB_PATH.parent.exists())
+
+        # Create database directory if it does not exist.
+        DB_PATH.parent.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        print(
+            "PARENT EXISTS AFTER CREATE:",
+            DB_PATH.parent.exists()
+        )
+
+        # Verify that the directory is writable.
+        if not os.access(DB_PATH.parent, os.W_OK):
+            raise PermissionError(
+                f"Database directory is not writable: {DB_PATH.parent}"
+            )
+
+        connection = sqlite3.connect(
+            str(DB_PATH),
+            timeout=30
+        )
+
+        connection.row_factory = sqlite3.Row
+
+        print("DATABASE CONNECTION SUCCESSFUL")
+        print("=========================================")
+
+        return connection
+
+    except Exception as error:
+        print("DATABASE CONNECTION FAILED")
+        print("ERROR TYPE:", type(error).__name__)
+        print("ERROR DETAILS:", repr(error))
+        print("DATABASE PATH:", DB_PATH)
+        print("DATABASE PARENT:", DB_PATH.parent)
+        raise
+
+
+# ==========================================
+# INITIALIZE AUTHENTICATION TABLE
+# ==========================================
 
 def initialize_auth_table():
-    with get_db() as connection:
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS auth_users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT UNIQUE NOT NULL,
-                email TEXT UNIQUE NOT NULL,
-                password_hash TEXT NOT NULL,
-                role TEXT NOT NULL DEFAULT 'student',
-                student_id TEXT UNIQUE,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+
+    try:
+        with get_db() as connection:
+
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS auth_users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT UNIQUE NOT NULL,
+                    email TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'student',
+                    student_id TEXT UNIQUE,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            connection.commit()
+
+        print("Authentication table initialized successfully.")
+
+    except Exception as error:
+        print("AUTH TABLE INITIALIZATION FAILED:", repr(error))
+        raise
 
 
 initialize_auth_table()
 
 
+# ==========================================
+# JWT TOKEN GENERATION
+# ==========================================
+
 def create_token(username, role, student_id=None):
+
     expire = datetime.now(timezone.utc) + timedelta(
         minutes=ACCESS_TOKEN_EXPIRE_MINUTES
     )
@@ -88,11 +192,20 @@ def create_token(username, role, student_id=None):
         "exp": expire,
     }
 
-    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+    return jwt.encode(
+        payload,
+        SECRET_KEY,
+        algorithm=ALGORITHM
+    )
 
+
+# ==========================================
+# STUDENT REGISTRATION
+# ==========================================
 
 @router.post("/register", status_code=201)
 def register_student(data: StudentRegister):
+
     student_id = data.student_id.strip()
     student_name = data.student_name.strip()
     email = data.email.strip().lower()
@@ -105,6 +218,7 @@ def register_student(data: StudentRegister):
 
     try:
         with get_db() as connection:
+
             student = connection.execute("""
                 SELECT Student_ID, Student_Name
                 FROM students
@@ -118,16 +232,23 @@ def register_student(data: StudentRegister):
                     detail="Student ID not found. Contact your college."
                 )
 
-            if student["Student_Name"].strip().lower() != student_name.lower():
+            if (
+                student["Student_Name"].strip().lower()
+                != student_name.lower()
+            ):
                 raise HTTPException(
                     status_code=400,
                     detail="Student name does not match college record."
                 )
 
             existing = connection.execute("""
-                SELECT id FROM auth_users
+                SELECT id
+                FROM auth_users
                 WHERE student_id = ? OR email = ?
-            """, (student["Student_ID"], email)).fetchone()
+            """, (
+                student["Student_ID"],
+                email
+            )).fetchone()
 
             if existing:
                 raise HTTPException(
@@ -148,6 +269,8 @@ def register_student(data: StudentRegister):
                 student["Student_ID"]
             ))
 
+            connection.commit()
+
         return {
             "status": "success",
             "message": "Student account created. Please log in."
@@ -155,21 +278,41 @@ def register_student(data: StudentRegister):
 
     except HTTPException:
         raise
+
     except sqlite3.IntegrityError:
         raise HTTPException(
             status_code=409,
             detail="Student account or email already exists."
         )
 
+    except Exception as error:
+        print("STUDENT REGISTRATION ERROR:", repr(error))
+        raise HTTPException(
+            status_code=500,
+            detail="Registration failed due to a server error."
+        )
+
+
+# ==========================================
+# LOGIN
+# ==========================================
 
 @router.post("/login")
 def login(data: LoginInput):
+
     username = data.username.strip()
     password = data.password
 
     # Admin login
-    if username == ADMIN_USERNAME and password == ADMIN_PASSWORD:
-        token = create_token(username, "admin")
+    if (
+        username == ADMIN_USERNAME
+        and password == ADMIN_PASSWORD
+    ):
+        token = create_token(
+            username,
+            "admin"
+        )
+
         return {
             "access_token": token,
             "token_type": "bearer",
@@ -178,15 +321,29 @@ def login(data: LoginInput):
         }
 
     # Student login
-    with get_db() as connection:
-        user = connection.execute("""
-            SELECT username, email, password_hash, role, student_id
-            FROM auth_users
-            WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)
-        """, (username, username)).fetchone()
+    try:
+        with get_db() as connection:
+
+            user = connection.execute("""
+                SELECT username, email, password_hash, role, student_id
+                FROM auth_users
+                WHERE LOWER(username) = LOWER(?)
+                   OR LOWER(email) = LOWER(?)
+            """, (
+                username,
+                username
+            )).fetchone()
+
+    except Exception as error:
+        print("LOGIN DATABASE ERROR:", repr(error))
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to access the authentication database."
+        )
 
     if not user or not password_hash.verify(
-        password, user["password_hash"]
+        password,
+        user["password_hash"]
     ):
         raise HTTPException(
             status_code=401,
@@ -208,9 +365,14 @@ def login(data: LoginInput):
     }
 
 
+# ==========================================
+# CURRENT USER AUTHENTICATION
+# ==========================================
+
 def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security)
 ):
+
     try:
         payload = jwt.decode(
             credentials.credentials,
@@ -233,6 +395,12 @@ def get_current_user(
             "student_id": payload.get("student_id")
         }
 
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(
+            status_code=401,
+            detail="Session expired. Please log in again."
+        )
+
     except jwt.InvalidTokenError:
         raise HTTPException(
             status_code=401,
@@ -240,19 +408,35 @@ def get_current_user(
         )
 
 
-def get_current_admin(user=Depends(get_current_user)):
+# ==========================================
+# ADMIN ACCESS
+# ==========================================
+
+def get_current_admin(
+    user=Depends(get_current_user)
+):
+
     if user["role"] != "admin":
         raise HTTPException(
             status_code=403,
             detail="Admin access required"
         )
+
     return user
 
 
-def get_current_student(user=Depends(get_current_user)):
+# ==========================================
+# STUDENT ACCESS
+# ==========================================
+
+def get_current_student(
+    user=Depends(get_current_user)
+):
+
     if user["role"] != "student":
         raise HTTPException(
             status_code=403,
             detail="Student access required"
         )
+
     return user
